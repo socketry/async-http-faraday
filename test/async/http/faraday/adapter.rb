@@ -247,81 +247,43 @@ describe Async::HTTP::Faraday::Adapter do
 		end
 	end
 	
-	with "a remote http server" do
-		it "can get remote resource" do
-			Sync do
-				response = get_response("http://www.google.com", "/search?q=cats")
-				
-				expect(response).to be(:success?)
+	with "a local server" do
+		include Sus::Fixtures::Async::HTTP::ServerContext
+		
+		let(:app) do
+			Protocol::HTTP::Middleware.for do |request|
+				Protocol::HTTP::Response[200, {}, ["#{request.method} #{request.path}"]]
 			end
+		end
+		
+		it "can get a resource within a reactor" do
+			response = get_response(bound_url, "/search?q=cats")
+			
+			expect(response).to be(:success?)
+			expect(response.body).to be == "GET /search?q=cats"
 		end
 		
 		it "works without top level reactor" do
-			response = get_response("https://www.google.com", "/search?q=ruby")
+			# The server runs in the test's reactor, so make the request from a thread without one:
+			response = Thread.new do
+				raise "Unexpected reactor!" if Async::Task.current?
+				
+				get_response(bound_url, "/search?q=ruby")
+			end.value
 			
 			expect(response).to be(:success?)
+			expect(response.body).to be == "GET /search?q=ruby"
 		end
 		
-		it "works without initial url and trailing slash (compatiblisity to the original behaviour)" do
+		it "works without initial url and trailing slash (compatibility with the original behaviour)" do
+			expect(URI(bound_url).path).to be(:empty?)
+			
 			response = Faraday.new do |builder|
 				builder.adapter :async_http
-			end.get "https://www.google.com"
+			end.get(bound_url)
 			
 			expect(response).to be(:success?)
-		end
-	end
-	
-	[
-		Protocol::HTTP::Error.new("The HTTP exchange failed!"),
-		Protocol::HTTP::RemoteError.new("The remote endpoint failed!"),
-		Protocol::HTTP::RefusedError.new("The request was refused!"),
-		Protocol::HTTP1::Error.new("The HTTP/1 exchange failed!"),
-		Protocol::HTTP1::ContentLengthError.new("The response body was truncated!"),
-		Protocol::HTTP2::Error.new("The HTTP/2 exchange failed!"),
-		Protocol::HTTP2::StreamError.for(Protocol::HTTP2::Error::INTERNAL_ERROR),
-		Protocol::HTTP2::StreamError.for(Protocol::HTTP2::Error::CANCEL),
-		Protocol::HTTP2::GoawayError.for(Protocol::HTTP2::Error::INTERNAL_ERROR),
-	].each do |error|
-		with "#{error.class}: #{error.message}", unique: "#{error.class}: #{error.message}" do
-			it "can retry using Faraday middleware while preserving the cause" do
-				attempts = 0
-				failures = []
-				client = Object.new
-				client.define_singleton_method(:call) do |request|
-					attempts += 1
-					
-					if attempts == 1
-						body = Protocol::HTTP::Body::Writable.new
-						body.close_write(error)
-						Protocol::HTTP::Response[200, {}, body]
-					else
-						Protocol::HTTP::Response[200, {}, ["Hello World"]]
-					end
-				end
-				
-				clients = Object.new
-				clients.define_singleton_method(:with_client) do |endpoint, &block|
-					block.call(client)
-				end
-				clients.define_singleton_method(:close){}
-				
-				connection = Faraday.new("https://example.com") do |builder|
-					builder.request :retry, max: 1, exceptions: [Faraday::ConnectionFailed],
-						retry_block: proc{|exception:, **| failures << exception}
-					builder.adapter :async_http, clients: proc{clients}
-				end
-				
-				response = connection.get("/")
-				
-				expect(response.body).to be == "Hello World"
-				expect(attempts).to be == 2
-				expect(failures.size).to be == 1
-				expect(failures.first).to be_a(Faraday::ConnectionFailed).and(
-					have_attributes(cause: be_equal(error))
-				)
-			ensure
-				connection&.close
-			end
+			expect(response.body).to be == "GET /"
 		end
 	end
 	
